@@ -18,20 +18,10 @@ on:
         required: true
         default: true
         type: boolean
-      platform:
-        description: Platforms to build
-        required: true
-        default: all
-        type: choice
-        options:
-          - all
-          - windows-x64
-          - macos-x64
-          - linux-x64
 
 permissions: {}
 concurrency:
-  group: desktop-package-${{ github.event.inputs.platform || 'all' }}
+  group: desktop-package
   cancel-in-progress: false
 
 jobs:
@@ -42,7 +32,6 @@ jobs:
     outputs:
       tag: ${{ steps.prepare.outputs.tag }}
       source_commit: ${{ steps.prepare.outputs.source_commit }}
-      matrix: ${{ steps.prepare.outputs.matrix }}
     steps:
       - name: Resolve source and ensure release
         id: prepare
@@ -52,7 +41,6 @@ jobs:
           TARGET_REPO: ${{ secrets.SOURCE_REPO }}
           SOURCE_REF: ${{ secrets.SOURCE_REF || 'main' }}
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PLATFORM: ${{ inputs.platform }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
@@ -99,32 +87,19 @@ jobs:
 
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "source_commit=$commit_sha" >> "$GITHUB_OUTPUT"
-          case "$INPUT_PLATFORM" in
-            all)
-              echo 'matrix={"include":[{"label":"windows-x64","os":"windows-latest"},{"label":"macos-x64","os":"macos-15-intel"},{"label":"linux-x64","os":"ubuntu-24.04"}]}' >> "$GITHUB_OUTPUT"
-              ;;
-            windows-x64)
-              echo 'matrix={"include":[{"label":"windows-x64","os":"windows-latest"}]}' >> "$GITHUB_OUTPUT"
-              ;;
-            macos-x64)
-              echo 'matrix={"include":[{"label":"macos-x64","os":"macos-15-intel"}]}' >> "$GITHUB_OUTPUT"
-              ;;
-            linux-x64)
-              echo 'matrix={"include":[{"label":"linux-x64","os":"ubuntu-24.04"}]}' >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo 'Invalid platform input.' >&2
-              exit 1
-              ;;
-          esac
-
   package:
     name: Build ${{ matrix.label }}
     needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.prepare-release.outputs.matrix) }}
+        include:
+          - label: windows-x64
+            os: windows-latest
+          - label: macos-x64
+            os: macos-15-intel
+          - label: linux-x64
+            os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
