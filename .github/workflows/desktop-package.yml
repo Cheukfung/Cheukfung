@@ -18,10 +18,20 @@ on:
         required: true
         default: true
         type: boolean
+      platform:
+        description: Platforms to build
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - windows-x64
+          - macos-x64
+          - linux-x64
 
 permissions: {}
 concurrency:
-  group: desktop-package
+  group: desktop-package-${{ github.event.inputs.platform || 'all' }}
   cancel-in-progress: false
 
 jobs:
@@ -78,8 +88,10 @@ jobs:
               args+=(--latest)
             fi
             if ! gh "${args[@]}" > "$work/create.out" 2> "$work/create.err"; then
-              echo 'Unable to create release.' >&2
-              exit 1
+              if ! gh api "repos/$TARGET_REPO/releases/tags/$tag" > /dev/null 2>&1; then
+                echo 'Unable to create release.' >&2
+                exit 1
+              fi
             fi
           fi
 
@@ -89,6 +101,7 @@ jobs:
   package:
     name: Build ${{ matrix.label }}
     needs: prepare-release
+    if: ${{ github.event.inputs.platform == 'all' || matrix.label == github.event.inputs.platform }}
     strategy:
       fail-fast: false
       matrix:
@@ -131,21 +144,23 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/apt.log"
-          if ! sudo apt-get update > "$log" 2>&1; then
+          if ! sudo apt-get -o DPkg::Lock::Timeout=180 update > "$log" 2>&1; then
+            tail -n 25 "$log" >&2
             echo 'Package index update failed.' >&2
             exit 1
           fi
-          sudo apt-get install -y --no-install-recommends \
+          if ! sudo apt-get -o DPkg::Lock::Timeout=180 install -y --no-install-recommends \
             build-essential pkg-config cmake clang libclang-dev perl \
             libdbus-1-dev libssl-dev libfontconfig1-dev libfreetype-dev libasound2-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev \
             libxext-dev libxrandr2-dev libxi-dev libxcursor1-dev libxinerama1-dev \
             libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-sync-dev \
-            libvulkan-dev libgl1-mesa-dev libegl1-mesa-dev >> "$log" 2>&1 || {
-              echo 'Build dependencies installation failed.' >&2
-              exit 1
-            }
+            libvulkan-dev libgl1-mesa-dev libegl1-mesa-dev >> "$log" 2>&1; then
+            tail -n 30 "$log" >&2
+            echo 'Build dependencies installation failed.' >&2
+            exit 1
+          fi
           echo 'Linux dependencies installed.'
 
       - name: Toolchain setup
