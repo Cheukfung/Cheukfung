@@ -1,0 +1,258 @@
+name: desktop-package
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag; leave empty to use the source version
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: Create a new release as a pre-release
+        required: true
+        default: true
+        type: boolean
+      replace_asset:
+        description: Replace an existing asset with the same name
+        required: true
+        default: true
+        type: boolean
+
+permissions: {}
+concurrency:
+  group: desktop-package
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+      source_commit: ${{ steps.prepare.outputs.source_commit }}
+    steps:
+      - name: Resolve source and ensure release
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TARGET_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_REF: ${{ secrets.SOURCE_REF || 'main' }}
+          INPUT_TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/release-prepare"
+          mkdir -p "$work"
+
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            gh api "repos/$TARGET_REPO/contents/Cargo.toml?ref=$SOURCE_REF" --jq '.content' 2> "$work/manifest.err" | base64 --decode > "$work/Cargo.toml"
+            version=$(awk '/^\[workspace\.package\]/{pkg=1;next} /^\[/{pkg=0} pkg && /^version *=/{split($0,v,"\""); print v[2]; exit}' "$work/Cargo.toml")
+            tag="v$version"
+          fi
+
+          if [[ ! "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]]; then
+            echo 'Invalid release tag.' >&2
+            exit 1
+          fi
+
+          commit_sha=$(gh api "repos/$TARGET_REPO/commits/$SOURCE_REF" --jq '.sha' 2> "$work/commit.err")
+          if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Unable to resolve source commit.' >&2
+            exit 1
+          fi
+
+          if ! gh api "repos/$TARGET_REPO/releases/tags/$tag" > "$work/release.json" 2> "$work/lookup.err"; then
+            if ! grep -q 'HTTP 404' "$work/lookup.err"; then
+              echo 'Unable to inspect release.' >&2
+              exit 1
+            fi
+            args=(release create "$tag" --repo "$TARGET_REPO" --target "$commit_sha" --title "$tag" --notes "Desktop packages for $tag.")
+            if [ "$PRERELEASE" = 'true' ]; then
+              args+=(--prerelease --latest=false)
+            else
+              args+=(--latest)
+            fi
+            if ! gh "${args[@]}" > "$work/create.out" 2> "$work/create.err"; then
+              echo 'Unable to create release.' >&2
+              exit 1
+            fi
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "source_commit=$commit_sha" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Build ${{ matrix.label }}
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+          - label: macos-x64
+            os: macos-15-intel
+          - label: linux-x64
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ needs.prepare-release.outputs.source_commit }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+          path: source
+
+      - name: Restore build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            source/target
+          key: desktop-${{ matrix.label }}-${{ hashFiles('source/Cargo.lock') }}
+          restore-keys: |
+            desktop-${{ matrix.label }}-
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/apt.log"
+          if ! sudo apt-get update > "$log" 2>&1; then
+            echo 'Package index update failed.' >&2
+            exit 1
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake clang libclang-dev perl \
+            libdbus-1-dev libssl-dev libfontconfig1-dev libfreetype-dev libasound2-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev \
+            libxext-dev libxrandr2-dev libxi-dev libxcursor1-dev libxinerama1-dev \
+            libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-sync-dev \
+            libvulkan-dev libgl1-mesa-dev libegl1-mesa-dev >> "$log" 2>&1 || {
+              echo 'Build dependencies installation failed.' >&2
+              exit 1
+            }
+          echo 'Linux dependencies installed.'
+
+      - name: Toolchain setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup default stable > "$RUNNER_TEMP/rustup-default.log" 2>&1
+          rustc --version
+
+      - name: Build desktop packages
+        id: package
+        working-directory: source
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ needs.prepare-release.outputs.tag }}
+          APP_PUBLIC_NAME: ${{ secrets.APP_PUBLIC_NAME }}
+          EXPECTED_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = Join-Path $env:RUNNER_TEMP 'desktop-build.log'
+
+          if ($IsWindows) {
+            & pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./ci/package-windows.ps1 *> $log
+            $rc = $LASTEXITCODE
+          } elseif ($IsMacOS) {
+            & bash ./ci/package-macos.sh *> $log
+            $rc = $LASTEXITCODE
+          } else {
+            & bash ./ci/package-linux.sh *> $log
+            $rc = $LASTEXITCODE
+          }
+
+          if ($rc -ne 0) {
+            $srcPath = (Get-Location).Path
+            $lines = Get-Content -LiteralPath $log -Tail 30 -ErrorAction SilentlyContinue
+            foreach ($line in $lines) {
+              $clean = [string]$line
+              $clean = $clean.Replace($srcPath, '<SRC>')
+              $clean = $clean -replace '(?i)jf[-_][A-Za-z0-9_-]+', '<internal>'
+              $clean = $clean -replace 'Cheukfung/[A-Za-z0-9_.-]+', '<repo>'
+              Write-Host $clean
+            }
+            throw 'Desktop packaging script failed.'
+          }
+
+          $dist = Join-Path (Get-Location).Path 'target/dist'
+          if (-not (Test-Path -LiteralPath $dist -PathType Container)) {
+            throw 'Output directory was not created.'
+          }
+          $files = @(Get-ChildItem -LiteralPath $dist -File)
+          if ($files.Count -lt 1) {
+            throw 'No packages were produced.'
+          }
+
+          $names = @()
+          foreach ($f in $files) {
+            if ($f.Name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(zip|tar\.gz|exe)$') {
+              throw 'Unexpected file name in output directory.'
+            }
+            $names += $f.Name
+          }
+
+          "asset_names=$($names -join ';')" | Out-File -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Desktop build succeeded with $($files.Count) package(s)."
+
+      - name: Publish release assets
+        working-directory: source
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TARGET_REPO: ${{ secrets.SOURCE_REPO }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+          ASSET_NAMES: ${{ steps.package.outputs.asset_names }}
+          REPLACE_ASSET: ${{ inputs.replace_asset }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logDir = Join-Path $env:RUNNER_TEMP 'publish-logs'
+          New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+
+          if ($env:RELEASE_TAG -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$') {
+            throw 'Invalid release tag.'
+          }
+
+          $stageDir = Join-Path $env:RUNNER_TEMP 'release-upload'
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          $dist = Join-Path (Get-Location).Path 'target/dist'
+          $names = @($env:ASSET_NAMES -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($names.Count -lt 1) { throw 'No assets to upload.' }
+
+          foreach ($name in $names) {
+            if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(zip|tar\.gz|exe)$') {
+              throw 'Invalid asset name.'
+            }
+            $src = Join-Path $dist $name
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+              throw 'Asset file is missing.'
+            }
+            $dst = Join-Path $stageDir $name
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+
+            $args = @('release', 'upload', $env:RELEASE_TAG, $dst, '--repo', $env:TARGET_REPO)
+            if ($env:REPLACE_ASSET -eq 'true') { $args += '--clobber' }
+            & gh @args *> (Join-Path $logDir ($name + '.log'))
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Release upload failed.'
+            }
+          }
+          Write-Host 'Platform packages published.'
