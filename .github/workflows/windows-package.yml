@@ -42,6 +42,14 @@ jobs:
           show-progress: false
           path: source
 
+      - name: Restore build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: source -> target
+          key: windows-msvc
+          cache-bin: false
+          cache-workspace-crates: true
+
       - name: Build Windows package
         id: package
         working-directory: source
@@ -65,8 +73,8 @@ jobs:
           TARGET_REPO: ${{ secrets.SOURCE_REPO }}
           SOURCE_COMMIT: ${{ steps.checkout.outputs.commit }}
           RELEASE_TAG: ${{ steps.package.outputs.tag }}
-          ARCHIVE_PATH: ${{ steps.package.outputs.archive }}
-          ASSET_NAME: ${{ steps.package.outputs.asset_name }}
+          OUTPUT_DIR: ${{ steps.package.outputs.output_dir }}
+          ASSET_NAMES: ${{ steps.package.outputs.asset_names }}
           PRERELEASE: ${{ inputs.prerelease }}
           REPLACE_ASSET: ${{ inputs.replace_asset }}
         run: |
@@ -77,11 +85,22 @@ jobs:
           if ($env:RELEASE_TAG -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$') {
             throw 'Release metadata is invalid.'
           }
-          if ($env:ASSET_NAME -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.zip$') {
-            throw 'Release metadata is invalid.'
+
+          $names = @($env:ASSET_NAMES -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($names.Count -lt 1) {
+            throw 'No release assets were produced.'
           }
-          if (-not (Test-Path -LiteralPath $env:ARCHIVE_PATH -PathType Leaf)) {
-            throw 'The packaged archive is missing.'
+
+          $files = @()
+          foreach ($name in $names) {
+            if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(zip|exe)$') {
+              throw 'Release metadata is invalid.'
+            }
+            $path = Join-Path $env:OUTPUT_DIR $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw 'A packaged file is missing.'
+            }
+            $files += $path
           }
 
           & gh api "repos/$env:TARGET_REPO" *> (Join-Path $logDir 'repository.log')
@@ -123,26 +142,36 @@ jobs:
               throw 'Unable to inspect release assets.'
             }
             $existingAssets = @(Get-Content -LiteralPath $assetLog -ErrorAction SilentlyContinue)
-            if ($existingAssets -contains $env:ASSET_NAME) {
-              throw 'The release asset already exists.'
+            foreach ($path in $files) {
+              if ($existingAssets -contains (Split-Path -Leaf $path)) {
+                throw 'A release asset already exists.'
+              }
             }
           }
 
           $stageDir = Join-Path $env:RUNNER_TEMP 'release-stage'
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
           New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-          $finalArchive = Join-Path $stageDir $env:ASSET_NAME
-          Copy-Item -LiteralPath $env:ARCHIVE_PATH -Destination $finalArchive -Force
 
-          $uploadArgs = @(
-            'release', 'upload', $env:RELEASE_TAG, $finalArchive,
-            '--repo', $env:TARGET_REPO
-          )
-          if ($env:REPLACE_ASSET -eq 'true') {
-            $uploadArgs += '--clobber'
-          }
-          & gh @uploadArgs *> (Join-Path $logDir 'upload.log')
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Unable to upload the release asset.'
+          $index = 0
+          foreach ($path in $files) {
+            $index++
+            $finalPath = Join-Path $stageDir (Split-Path -Leaf $path)
+            Copy-Item -LiteralPath $path -Destination $finalPath -Force
+
+            $uploadArgs = @(
+              'release', 'upload', $env:RELEASE_TAG, $finalPath,
+              '--repo', $env:TARGET_REPO
+            )
+            if ($env:REPLACE_ASSET -eq 'true') {
+              $uploadArgs += '--clobber'
+            }
+            & gh @uploadArgs *> (Join-Path $logDir "upload-$index.log")
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Unable to upload a release asset.'
+            }
           }
 
-          Write-Host 'Release package published.'
+          Write-Host 'Release packages published.'
