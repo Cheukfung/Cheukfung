@@ -141,7 +141,7 @@ jobs:
             build-essential pkg-config cmake clang libclang-dev perl \
             libdbus-1-dev libssl-dev libfontconfig1-dev libfreetype-dev libasound2-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev \
-            libxext-dev libxrandr2-dev libxi-dev libxcursor1-dev libxinerama1-dev \
+            libxext-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev \
             libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-sync-dev \
             libvulkan-dev libgl1-mesa-dev libegl1-mesa-dev >> "$log" 2>&1; then
