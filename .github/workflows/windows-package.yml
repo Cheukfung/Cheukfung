@@ -43,12 +43,16 @@ jobs:
           path: source
 
       - name: Restore build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          workspaces: source -> target
-          key: windows-msvc
-          cache-bin: false
-          cache-workspace-crates: true
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            source/target
+          key: build-${{ runner.os }}-${{ hashFiles('source/Cargo.lock') }}
+          restore-keys: |
+            build-${{ runner.os }}-
 
       - name: Build Windows package
         id: package
