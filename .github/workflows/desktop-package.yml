@@ -60,7 +60,10 @@ jobs:
             exit 1
           fi
 
-          commit_sha=$(gh api "repos/$TARGET_REPO/commits/$SOURCE_REF" --jq '.sha' 2> "$work/commit.err")
+          commit_sha=$(gh api "repos/$TARGET_REPO/commits/$tag" --jq '.sha' 2> "$work/commit.err" || true)
+          if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            commit_sha=$(gh api "repos/$TARGET_REPO/commits/$SOURCE_REF" --jq '.sha' 2> "$work/commit.err")
+          fi
           if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo 'Unable to resolve source commit.' >&2
             exit 1
@@ -170,6 +173,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
           $log = Join-Path $env:RUNNER_TEMP 'desktop-build.log'
+          $dist = Join-Path (Get-Location).Path 'target/dist'
+          if (Test-Path -LiteralPath $dist) {
+            Remove-Item -LiteralPath $dist -Recurse -Force
+          }
 
           if ($IsWindows) {
             & pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./ci/package-windows.ps1 *> $log
