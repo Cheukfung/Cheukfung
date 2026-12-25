@@ -99,6 +99,8 @@ jobs:
         include:
           - label: windows-x64
             os: windows-latest
+          - label: macos-arm64
+            os: macos-15
           - label: macos-x64
             os: macos-15-intel
           - label: linux-x64
