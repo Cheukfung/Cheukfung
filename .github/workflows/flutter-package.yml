@@ -1,0 +1,167 @@
+name: Flutter package
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag
+        required: true
+        type: string
+      platform:
+        description: Packages
+        type: choice
+        options: [all, android, ios]
+        default: all
+      dry_run:
+        description: Verify packages without uploading
+        type: boolean
+        default: true
+      replace_asset:
+        description: Replace files of the same name
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: flutter-package-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      revision: ${{ steps.resolve.outputs.revision }}
+      platforms: ${{ steps.resolve.outputs.platforms }}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.FLUTTER_SOURCE_TOKEN || secrets.SOURCE_TOKEN }}
+          REPO: ${{ secrets.FLUTTER_SOURCE_REPO }}
+          TAG: ${{ inputs.tag }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          api() { gh api "repos/$REPO/$1" --jq "$2" 2>"$RUNNER_TEMP/api.err"; }
+          test "$(api "releases/tags/$TAG" '.tag_name')" = "$TAG"
+          sha=$(api "commits/refs/tags/$TAG" '.sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          case "$(api "compare/$sha...main" '.status')" in
+            identical|ahead) ;;
+            *) echo "Release commit must be on main"; exit 1 ;;
+          esac
+          echo "revision=$sha" >> "$GITHUB_OUTPUT"
+          case "$PLATFORM" in
+            all) echo 'platforms=["android","ios"]' ;;
+            android|ios) echo "platforms=[\"$PLATFORM\"]" ;;
+            *) exit 1 ;;
+          esac >> "$GITHUB_OUTPUT"
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.resolve.outputs.platforms) }}
+    runs-on: ${{ matrix.platform == 'ios' && 'macos-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    env:
+      TAG: ${{ inputs.tag }}
+      LANG: en_US.UTF-8
+    steps:
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
+        with:
+          flutter-version: '3.47.5'
+          channel: stable
+          cache: false
+      - name: Fetch fixed source revision
+        env:
+          GH_TOKEN: ${{ secrets.FLUTTER_SOURCE_TOKEN || secrets.SOURCE_TOKEN }}
+          REPO: ${{ secrets.FLUTTER_SOURCE_REPO }}
+          REVISION: ${{ needs.resolve.outputs.revision }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/tarball/$REVISION" > "$RUNNER_TEMP/source.tar.gz" 2>"$RUNNER_TEMP/fetch.err"
+          tar -xzf "$RUNNER_TEMP/source.tar.gz" --strip-components=1 2>"$RUNNER_TEMP/tar.err"
+          version=$(awk '/^version:/{print $2;exit}' pubspec.yaml)
+          test "v${version%+*}" = "$TAG"
+          [[ "${version##*+}" =~ ^[0-9]+$ ]]
+          echo "BUILD_NUMBER=${version##*+}" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/packages"
+      - name: Resolve dependencies and verify version
+        run: |
+          set -euo pipefail
+          flutter pub get >"$RUNNER_TEMP/pub.log" 2>&1
+          dart run tool/build_version.dart --check >"$RUNNER_TEMP/version.log" 2>&1
+      - name: Build and verify signed APKs
+        if: matrix.platform == 'android'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FLUTTER_ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.FLUTTER_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FLUTTER_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.FLUTTER_ANDROID_KEY_PASSWORD }}
+          CERT: ae04a00a31034353bce030ac4d84c0524cb7a24dbc88e30ddabb152b11ca985e
+        run: |
+          set -euo pipefail
+          umask 077
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          trap 'rm -f android/app/release.keystore android/keystore.properties' EXIT
+          printf %s "$KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+          printf '%s\n' storeFile=release.keystore "storePassword=$STORE_PASSWORD" \
+            "keyAlias=$KEY_ALIAS" "keyPassword=$KEY_PASSWORD" > android/keystore.properties
+          unset KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD
+          sdk=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          package() {
+            local apk="build/app/outputs/flutter-apk/$1" abi="$2" offset="$3"
+            "$sdk/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/cert"
+            test "$(awk '/certificate SHA-256 digest:/ && !/Source Stamp/ {print $NF}' "$RUNNER_TEMP/cert")" = "$CERT"
+            "$sdk/aapt" dump badging "$apk" > "$RUNNER_TEMP/info" 2>&1
+            grep -Fq "package: name='com.cheukfung.jf_flutter' versionCode='$((BUILD_NUMBER+offset))' versionName='${TAG#v}'" "$RUNNER_TEMP/info"
+            cp "$apk" "$RUNNER_TEMP/packages/jf-app-$TAG-android-$abi.apk"
+            echo "Verified $abi APK"
+          }
+          build() {
+            for attempt in 1 2 3; do
+              if flutter build apk --no-pub --release "$@" > "$RUNNER_TEMP/android.log" 2>&1; then return 0; fi
+              echo "Android build attempt $attempt failed"
+            done
+            return 1
+          }
+          build --split-per-abi
+          package app-armeabi-v7a-release.apk armeabi-v7a 1000
+          package app-arm64-v8a-release.apk arm64-v8a 2000
+          package app-x86_64-release.apk x86_64 4000
+          build
+          package app-release.apk universal 0
+      - name: Build unsigned device IPA
+        if: matrix.platform == 'ios'
+        run: |
+          set -euo pipefail
+          flutter build ios --release --no-codesign --no-pub > "$RUNNER_TEMP/ios.log" 2>&1
+          app=build/ios/iphoneos/Runner.app
+          test -x "$app/Runner"
+          test ! -f "$app/embedded.mobileprovision"
+          if codesign -dv "$app" >/dev/null 2>&1; then exit 1; fi
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" = "${TAG#v}"
+          test "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" = "$BUILD_NUMBER"
+          mkdir "$RUNNER_TEMP/Payload"
+          ditto "$app" "$RUNNER_TEMP/Payload/Runner.app"
+          cd "$RUNNER_TEMP"
+          ipa="packages/jf-app-$TAG-ios-unsigned.ipa"
+          zip -qry "$ipa" Payload
+          unzip -tq "$ipa"
+      - name: Upload only to the original release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.FLUTTER_RELEASE_TOKEN || secrets.RELEASE_TOKEN }}
+          REPO: ${{ secrets.FLUTTER_SOURCE_REPO }}
+          REPLACE: ${{ inputs.replace_asset }}
+          REVISION: ${{ needs.resolve.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$REPO/commits/refs/tags/$TAG" --jq .sha 2>/dev/null)" = "$REVISION"
+          args=(release upload "$TAG" "$RUNNER_TEMP"/packages/* -R "$REPO")
+          if [ "$REPLACE" = true ]; then args+=(--clobber); fi
+          gh "${args[@]}" > "$RUNNER_TEMP/upload.log" 2>&1
