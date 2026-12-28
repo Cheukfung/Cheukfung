@@ -64,7 +64,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: ${{ fromJSON(needs.resolve.outputs.platforms) }}
-    runs-on: ${{ matrix.platform == 'ios' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.platform == 'ios' && 'macos-15-intel' || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
       TAG: ${{ inputs.tag }}
@@ -139,9 +139,11 @@ jobs:
         if: matrix.platform == 'ios'
         run: |
           set -euo pipefail
+          test "$(uname -m)" = x86_64
           flutter build ios --release --no-codesign --no-pub > "$RUNNER_TEMP/ios.log" 2>&1
           app=build/ios/iphoneos/Runner.app
           test -x "$app/Runner"
+          xcrun lipo -verify_arch arm64 "$app/Runner"
           test ! -f "$app/embedded.mobileprovision"
           if codesign -dv "$app" >/dev/null 2>&1; then exit 1; fi
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" = "${TAG#v}"
