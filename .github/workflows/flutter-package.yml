@@ -89,6 +89,11 @@ jobs:
           [[ "${version##*+}" =~ ^[0-9]+$ ]]
           echo "BUILD_NUMBER=${version##*+}" >> "$GITHUB_ENV"
           mkdir "$RUNNER_TEMP/packages"
+      - name: Select Xcode for Intel iOS builds
+        if: matrix.platform == 'ios'
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
       - name: Resolve dependencies and verify version
         run: |
           set -euo pipefail
@@ -140,10 +145,21 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
-          flutter build ios --release --no-codesign --no-pub > "$RUNNER_TEMP/ios.log" 2>&1
+          for attempt in 1 2; do
+            if flutter build ios --release --no-codesign --no-pub > "$RUNNER_TEMP/ios.log" 2>&1; then
+              echo "Device build complete"
+              break
+            fi
+            echo "Device build attempt $attempt failed"
+            for cause in 'No space left' 'timed out' 'Could not resolve package' 'Swift Compiler Error' 'module not found' 'requires Xcode' 'deployment target' 'CodeSign' 'PhaseScriptExecution' 'CocoaPods' 'architecture' 'failed to download'; do
+              if grep -qi "$cause" "$RUNNER_TEMP/ios.log"; then echo "Build diagnostic: $cause"; fi
+            done
+            if [ "$attempt" = 2 ]; then exit 1; fi
+          done
           app=build/ios/iphoneos/Runner.app
           test -x "$app/Runner"
           xcrun lipo -verify_arch arm64 "$app/Runner"
+          echo "Verified device architecture"
           test ! -f "$app/embedded.mobileprovision"
           if codesign -dv "$app" >/dev/null 2>&1; then exit 1; fi
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" = "${TAG#v}"
