@@ -158,7 +158,7 @@ jobs:
           done
           app=build/ios/iphoneos/Runner.app
           test -x "$app/Runner"
-          xcrun lipo -verify_arch arm64 "$app/Runner"
+          xcrun lipo "$app/Runner" -verify_arch arm64
           echo "Verified device architecture"
           test ! -f "$app/embedded.mobileprovision"
           if codesign -dv "$app" >/dev/null 2>&1; then exit 1; fi
