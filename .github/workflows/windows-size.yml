@@ -2,11 +2,17 @@ name: Windows size comparison
 
 on:
   workflow_dispatch:
+    inputs:
+      series:
+        description: Compare compiler settings, or select one profile for dependency probes
+        type: choice
+        options: [compiler, thin, size, size-1]
+        default: compiler
 
 permissions: {}
 
 concurrency:
-  group: windows-size
+  group: ${{ inputs.series == 'compiler' && 'windows-size' || 'windows-size-features' }}
   cancel-in-progress: false
 
 jobs:
@@ -37,11 +43,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { profile: baseline,  opt: '3', lto: 'false', units: '16' }
-          - { profile: thin,      opt: '3', lto: thin,    units: '16' }
-          - { profile: size,      opt: s,   lto: thin,    units: '16' }
-          - { profile: size-1,    opt: s,   lto: thin,    units: '1' }
+        profile: ${{ fromJSON(inputs.series == 'compiler' && '["baseline","thin","size","size-1"]' || '["control","der","tracing","logging","targets","combined"]') }}
+    env:
+      SERIES: ${{ inputs.series }}
+      VARIANT: ${{ matrix.profile }}
     steps:
       - name: Fetch matching source without persisting credentials
         shell: bash
@@ -69,13 +74,24 @@ jobs:
           cargo -V
           cargo fetch --locked --target x86_64-pc-windows-msvc *> "$env:RUNNER_TEMP/fetch.log"
           if ($LASTEXITCODE) { throw 'Dependency fetch failed.' }
+      - name: Select release profile
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          series = os.environ["SERIES"]
+          profile = os.environ["VARIANT"] if series == "compiler" else series
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
+              print("CARGO_PROFILE_RELEASE_DEBUG=false", file=env)
+              print("CARGO_PROFILE_RELEASE_STRIP=symbols", file=env)
+              print("CARGO_PROFILE_RELEASE_OPT_LEVEL=" + ("s" if profile in ("size", "size-1") else "3"), file=env)
+              print("CARGO_PROFILE_RELEASE_LTO=" + ("false" if profile == "baseline" else "thin"), file=env)
+              print("CARGO_PROFILE_RELEASE_CODEGEN_UNITS=" + ("1" if profile == "size-1" else "16"), file=env)
       - name: Build and measure packages
+        if: inputs.series == 'compiler'
         working-directory: source
         shell: pwsh
         env:
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt }}
-          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.units }}
           APP_PUBLIC_NAME: ${{ secrets.APP_PUBLIC_NAME }}
         run: |
           $env:GITHUB_OUTPUT = ''
@@ -91,6 +107,7 @@ jobs:
           $seconds = [math]::Round($timer.Elapsed.TotalSeconds, 1)
           "Packaging seconds=$seconds sampled_build_rss_bytes=$peak" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
       - name: Report sizes only
+        if: inputs.series == 'compiler'
         shell: python
         working-directory: source
         run: |
@@ -122,3 +139,122 @@ jobs:
                   report(f"{kind} exe={len(data)} zip={archive.stat().st_size} text={text} rdata={rdata}")
           except Exception:
               raise SystemExit("Invalid package layout or binary.")
+      - name: Compare features and estimate linked code size
+        if: inputs.series != 'compiler'
+        shell: python
+        working-directory: source
+        run: |
+          import os, re, struct, subprocess, time, tomllib, zipfile
+          from pathlib import Path
+          from collections import Counter
+
+          # Only the runner's disposable copy is edited. Never print paths, symbols, or build logs.
+          def probe():
+              variant = os.environ["VARIANT"]
+              target = "x86_64-pc-windows-msvc"
+              temp = Path(os.environ["RUNNER_TEMP"])
+              def packages():
+                  return {(p["name"], p["version"]) for p in tomllib.loads(Path("Cargo.lock").read_text("utf-8"))["package"]}
+
+              locked = packages()
+              (path, binary), = [(f, item["name"]) for f in Path("crates").glob("*/Cargo.toml")
+                              for item in tomllib.loads(f.read_text("utf-8")).get("bin", [])]
+              package = tomllib.loads(path.read_text("utf-8"))["package"]["name"]
+              if variant in ("der", "combined"):
+                  manifest = Path("Cargo.toml")
+                  text = manifest.read_text("utf-8")
+                  text, n = re.subn(r'(?m)^(rsa\s*=\s*{[^}\n]*?)features\s*=\s*\["pkcs5"\]',
+                                    r'\1default-features = false, features = ["std", "u64_digit"]', text)
+                  if n != 1:
+                      raise ValueError()
+                  manifest.write_text(text, encoding="utf-8")
+              if variant in ("tracing", "logging", "combined"):
+                  text = path.read_text("utf-8")
+                  extra = 'tracing = { workspace = true, features = ["release_max_level_info"] }'
+                  if variant != "tracing":
+                      extra += '\nlog = { version = "0.4", features = ["release_max_level_info"] }'
+                  text, n = re.subn(r'(?m)^tracing\.workspace = true$', extra, text)
+                  if n != 1:
+                      raise ValueError()
+                  path.write_text(text, encoding="utf-8")
+
+              if variant in ("targets", "combined"):
+                  # Only static prefix/level lists can use Targets without changing semantics.
+                  entry = path.parent / "src/main.rs"
+                  def simple_filter(m):
+                      levels = m[1].split(",")
+                      if levels.pop() != "warn" or not all(re.fullmatch(r"\w+=info", level) for level in levels):
+                          raise ValueError()
+                      names = ", ".join('"'+level.split("=")[0]+'"' for level in levels)
+                      return ("use tracing_subscriber::{filter::Targets, prelude::*};\n"
+                              "let levels = Targets::new().with_default(tracing::Level::WARN)"
+                              ".with_targets([" + names + "].map(|name| (name, tracing::Level::INFO)));\n"
+                              "tracing_subscriber::registry().with(tracing_subscriber::fmt::layer()).with(levels)")
+                  text,n = re.subn(r'tracing_subscriber::fmt\(\)\s*\.with_env_filter\("([^"]+)"\)',
+                                   simple_filter, entry.read_text("utf-8"))
+                  if n != 1:
+                      raise ValueError()
+                  entry.write_text(text, encoding="utf-8")
+                  manifest = Path("Cargo.toml")
+                  text,n = re.subn(r'(?m)^(tracing-subscriber\s*=\s*{[^}\n]*?)"env-filter",\s*',
+                                   r'\1',manifest.read_text("utf-8"))
+                  if n != 1:
+                      raise ValueError()
+                  manifest.write_text(text, encoding="utf-8")
+
+              linkmap = temp / "binary.map"
+              started = time.monotonic()
+              with (temp / "build.log").open("wb") as log:
+                  subprocess.run(["cargo", "rustc", "--offline", "--release", "-p", package, "--target", target,
+                                  "--bin", binary, "--target-dir", "target", "--", "-C", "link-arg=/MAP:"+str(linkmap)],
+                                 stdout=log, stderr=log, check=True)
+              elapsed = round(time.monotonic()-started, 1)
+              if not packages().issubset(locked):
+                  raise ValueError()
+              exe = Path("target") / target / "release" / (binary+".exe")
+              data = exe.read_bytes()
+              pe, = struct.unpack_from("<I", data, 60)
+              if data[pe:pe+4] != b"PE\0\0" or struct.unpack_from("<H", data, pe+92)[0] != 2:
+                  raise ValueError()
+              count, = struct.unpack_from("<H", data, pe+6)
+              start = pe + 24 + struct.unpack_from("<H", data, pe+20)[0]
+              sections = dict(struct.unpack_from("<8s8xI", data, start + 40*i) for i in range(count))
+              code = sections[b".text\0\0\0"]
+              const = sections[b".rdata\0\0"]
+              archive = temp / "binary.zip"
+              with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+                  z.write(exe, "app.exe")
+              print(f"Probe exe={len(data)} zip={archive.stat().st_size} text={code} rdata={const} seconds={elapsed}")
+              if not linkmap.exists():
+                  return
+              groups = {
+                  "UI": ("gpui", "taffy", "windows_", "windows-"),
+                  "Graphics": ("image", "usvg", "resvg", "tiny_skia", "exr", "tiff", "png", "font", "skrifa", "read_fonts"),
+                  "Office": ("calamine", "rust_xlsxwriter", "zip-", "quick_xml", "zopfli", "flate2", "zlib_rs"),
+                  "Transport": ("reqwest", "hyper", "rustls", "ring-", "tokio", "tungstenite", "url-", "http_"),
+                  "Storage": ("rusqlite", "libsqlite", "sqlite3", "openssl", "libcrypto", "libssl", "sqlcipher"),
+                  "Logging": ("tracing", "matchers", "log-"),
+                  "Text": ("regex", "icu_", "unicode_", "jiff", "encoding_rs"),
+              }
+              # Estimate .text from adjacent MSVC map entries. Inlining blurs ownership.
+              entries = {}
+              with linkmap.open("r", errors="replace") as f:
+                  for line in f:
+                      m = re.match(r"\s*0001:([0-9A-Fa-f]+)\s+\S+\s+[0-9A-Fa-f]+\s+f\s+(?:i\s+)?(.+)", line)
+                      if m and int(m[1],16) < code:
+                          address = int(m[1],16)
+                          obj = m[2].strip().lower()
+                          entries.setdefault(address, next((k for k,v in groups.items() if obj.startswith(v)), "Other"))
+              totals = Counter()
+              previous = 0
+              owner = "Other"
+              for address in sorted(entries):
+                  totals[owner] += address-previous
+                  previous, owner = address, entries[address]
+              totals[owner] += code-previous
+              print("Estimated text bytes", dict(totals), "entries", len(entries))
+
+          try:
+              probe()
+          except Exception as exc:
+              raise SystemExit("Probe failed: " + type(exc).__name__)
