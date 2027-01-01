@@ -6,13 +6,13 @@ on:
       series:
         description: Compare compiler settings, or select one profile for dependency probes
         type: choice
-        options: [compiler, thin, size, size-1]
+        options: [compiler, thin, size, size-1, verify]
         default: compiler
 
 permissions: {}
 
 concurrency:
-  group: ${{ inputs.series == 'compiler' && 'windows-size' || 'windows-size-features' }}
+  group: windows-size-${{ inputs.series }}
   cancel-in-progress: false
 
 jobs:
@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: ${{ fromJSON(inputs.series == 'compiler' && '["baseline","thin","size","size-1"]' || '["control","der","tracing","logging","targets","combined"]') }}
+        profile: ${{ fromJSON(inputs.series == 'verify' && '["verify"]' || inputs.series == 'compiler' && '["baseline","thin","size","size-1"]' || '["control","der","tracing","logging","targets","combined"]') }}
     env:
       SERIES: ${{ inputs.series }}
       VARIANT: ${{ matrix.profile }}
@@ -81,64 +81,14 @@ jobs:
           from pathlib import Path
           series = os.environ["SERIES"]
           profile = os.environ["VARIANT"] if series == "compiler" else series
+          if profile == "verify":
+              profile = "size-1"
           with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
               print("CARGO_PROFILE_RELEASE_DEBUG=false", file=env)
               print("CARGO_PROFILE_RELEASE_STRIP=symbols", file=env)
               print("CARGO_PROFILE_RELEASE_OPT_LEVEL=" + ("s" if profile in ("size", "size-1") else "3"), file=env)
               print("CARGO_PROFILE_RELEASE_LTO=" + ("false" if profile == "baseline" else "thin"), file=env)
               print("CARGO_PROFILE_RELEASE_CODEGEN_UNITS=" + ("1" if profile == "size-1" else "16"), file=env)
-      - name: Build and measure packages
-        if: inputs.series == 'compiler'
-        working-directory: source
-        shell: pwsh
-        env:
-          APP_PUBLIC_NAME: ${{ secrets.APP_PUBLIC_NAME }}
-        run: |
-          $env:GITHUB_OUTPUT = ''
-          $timer = [Diagnostics.Stopwatch]::StartNew()
-          $p = Start-Process pwsh -ArgumentList '-NoLogo -NoProfile -NonInteractive -File ./ci/package-windows.ps1' -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP/package.log" -RedirectStandardError "$env:RUNNER_TEMP/package.err"
-          $peak = 0
-          while (-not $p.WaitForExit(3000)) {
-            $rss = (Get-Process -Name rustc,cargo,link,cl,nmake,perl -ErrorAction SilentlyContinue | Measure-Object -Property WorkingSet64 -Sum).Sum
-            if ($rss -gt $peak) { $peak = $rss }
-          }
-          $timer.Stop()
-          if ($p.ExitCode -ne 0) { throw 'Packaging failed.' }
-          $seconds = [math]::Round($timer.Elapsed.TotalSeconds, 1)
-          "Packaging seconds=$seconds sampled_build_rss_bytes=$peak" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
-      - name: Report sizes only
-        if: inputs.series == 'compiler'
-        shell: python
-        working-directory: source
-        run: |
-          import os, struct, zipfile
-          from pathlib import Path
-
-          def report(line):
-              print(line)
-              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-                  summary.write(line + "\n\n")
-
-          try:
-              dist = Path("target/dist")
-              installer, = dist.glob("*.exe")
-              report(f"Installer bytes={installer.stat().st_size}")
-              for kind, pattern in (("Main", "*-windows-x64.zip"), ("Demo", "*-demo-*-windows-x64.zip")):
-                  archive, = (p for p in dist.glob(pattern) if ("-demo-" in p.name) == (kind == "Demo"))
-                  with zipfile.ZipFile(archive) as z:
-                      entry, = z.infolist()
-                      data = z.read(entry)
-                  pe, = struct.unpack_from("<I", data, 60)
-                  if data[pe:pe+4] != b"PE\0\0" or struct.unpack_from("<H", data, pe+92)[0] != 2:
-                      raise ValueError()
-                  count, = struct.unpack_from("<H", data, pe+6)
-                  start = pe + 24 + struct.unpack_from("<H", data, pe+20)[0]
-                  sections = dict(struct.unpack_from("<8s8xI", data, start + 40*i) for i in range(count))
-                  text = sections[b".text\0\0\0"]
-                  rdata = sections[b".rdata\0\0"]
-                  report(f"{kind} exe={len(data)} zip={archive.stat().st_size} text={text} rdata={rdata}")
-          except Exception:
-              raise SystemExit("Invalid package layout or binary.")
       - name: Compare features and estimate linked code size
         if: inputs.series != 'compiler'
         shell: python
@@ -160,7 +110,7 @@ jobs:
               (path, binary), = [(f, item["name"]) for f in Path("crates").glob("*/Cargo.toml")
                               for item in tomllib.loads(f.read_text("utf-8")).get("bin", [])]
               package = tomllib.loads(path.read_text("utf-8"))["package"]["name"]
-              if variant in ("der", "combined"):
+              if variant in ("der", "combined", "verify"):
                   manifest = Path("Cargo.toml")
                   text = manifest.read_text("utf-8")
                   text, n = re.subn(r'(?m)^(rsa\s*=\s*{[^}\n]*?)features\s*=\s*\["pkcs5"\]',
@@ -178,18 +128,19 @@ jobs:
                       raise ValueError()
                   path.write_text(text, encoding="utf-8")
 
-              if variant in ("targets", "combined"):
+              if variant in ("targets", "combined", "verify"):
                   # Only static prefix/level lists can use Targets without changing semantics.
                   entry = path.parent / "src/main.rs"
                   def simple_filter(m):
                       levels = m[1].split(",")
                       if levels.pop() != "warn" or not all(re.fullmatch(r"\w+=info", level) for level in levels):
                           raise ValueError()
-                      names = ", ".join('"'+level.split("=")[0]+'"' for level in levels)
-                      return ("use tracing_subscriber::{filter::Targets, prelude::*};\n"
-                              "let levels = Targets::new().with_default(tracing::Level::WARN)"
-                              ".with_targets([" + names + "].map(|name| (name, tracing::Level::INFO)));\n"
-                              "tracing_subscriber::registry().with(tracing_subscriber::fmt::layer()).with(levels)")
+                      names = [level.split("=")[0] for level in levels]
+                      selects = "".join(f'.with_target("{name}", Level::INFO)' for name in names)
+                      return ("use tracing::Level; use tracing_subscriber::{filter::Targets, prelude::*};\n"
+                              "fn log_targets() -> Targets {Targets::new().with_default(Level::WARN)"
+                              + selects + "}\n"
+                              "tracing_subscriber::registry().with(tracing_subscriber::fmt::layer()).with(log_targets())")
                   text,n = re.subn(r'tracing_subscriber::fmt\(\)\s*\.with_env_filter\("([^"]+)"\)',
                                    simple_filter, entry.read_text("utf-8"))
                   if n != 1:
@@ -228,7 +179,7 @@ jobs:
               if not linkmap.exists():
                   return
               groups = {
-                  "UI": ("gpui", "taffy", "windows_", "windows-"),
+                  "UI": ("gpui", "taffy", "windows_"),
                   "Graphics": ("image", "usvg", "resvg", "tiny_skia", "exr", "tiff", "png", "font", "skrifa", "read_fonts"),
                   "Office": ("calamine", "rust_xlsxwriter", "zip-", "quick_xml", "zopfli", "flate2", "zlib_rs"),
                   "Transport": ("reqwest", "hyper", "rustls", "ring-", "tokio", "tungstenite", "url-", "http_"),
@@ -237,6 +188,10 @@ jobs:
                   "Text": ("regex", "icu_", "unicode_", "jiff", "encoding_rs"),
               }
               # Estimate .text from adjacent MSVC map entries. Inlining blurs ownership.
+              # ThinLTO objects can be named after a codegen unit. Look for known
+              # crate names both in object paths and in decorated function names.
+              obj_patterns = [(k, re.compile(r"(?:^|[\\/.: ])(?:lib)?(?:" + "|".join(v) + ")")) for k,v in groups.items()]
+              symbol_patterns = [(k, re.compile(r"(?:^|[0-9_])(?:" + "|".join(name.rstrip("-") for name in v) + r")(?=[_0-9A-Z]|$)")) for k,v in groups.items()]
               entries = {}
               with linkmap.open("r", errors="replace") as f:
                   for line in f:
@@ -244,7 +199,11 @@ jobs:
                       if m and int(m[1],16) < code:
                           address = int(m[1],16)
                           obj = m[2].strip().lower()
-                          entries.setdefault(address, next((k for k,v in groups.items() if obj.startswith(v)), "Other"))
+                          group = next((k for k,pat in obj_patterns if pat.search(obj)), None)
+                          if group is None:
+                              sym = line.split()[1]
+                              group = next((k for k,pat in symbol_patterns if pat.search(sym)), "Other")
+                          entries.setdefault(address, group)
               totals = Counter()
               previous = 0
               owner = "Other"
@@ -258,3 +217,55 @@ jobs:
               probe()
           except Exception as exc:
               raise SystemExit("Probe failed: " + type(exc).__name__)
+      - name: Build and measure packages
+        if: inputs.series == 'compiler' || inputs.series == 'verify'
+        working-directory: source
+        shell: pwsh
+        env:
+          APP_PUBLIC_NAME: ${{ secrets.APP_PUBLIC_NAME }}
+        run: |
+          $env:GITHUB_OUTPUT = ''
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process pwsh -ArgumentList '-NoLogo -NoProfile -NonInteractive -File ./ci/package-windows.ps1' -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP/package.log" -RedirectStandardError "$env:RUNNER_TEMP/package.err"
+          $peak = 0
+          while (-not $p.WaitForExit(3000)) {
+            $rss = (Get-Process -Name rustc,cargo,link,cl,nmake,perl -ErrorAction SilentlyContinue | Measure-Object -Property WorkingSet64 -Sum).Sum
+            if ($rss -gt $peak) { $peak = $rss }
+          }
+          $timer.Stop()
+          if ($p.ExitCode -ne 0) { throw 'Packaging failed.' }
+          $seconds = [math]::Round($timer.Elapsed.TotalSeconds, 1)
+          "Packaging seconds=$seconds sampled_build_rss_bytes=$peak" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - name: Report sizes only
+        if: inputs.series == 'compiler' || inputs.series == 'verify'
+        shell: python
+        working-directory: source
+        run: |
+          import os, struct, zipfile
+          from pathlib import Path
+
+          def report(line):
+              print(line)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(line + "\n\n")
+
+          try:
+              dist = Path("target/dist")
+              installer, = dist.glob("*.exe")
+              report(f"Installer bytes={installer.stat().st_size}")
+              for kind, pattern in (("Main", "*-windows-x64.zip"), ("Demo", "*-demo-*-windows-x64.zip")):
+                  archive, = (p for p in dist.glob(pattern) if ("-demo-" in p.name) == (kind == "Demo"))
+                  with zipfile.ZipFile(archive) as z:
+                      entry, = z.infolist()
+                      data = z.read(entry)
+                  pe, = struct.unpack_from("<I", data, 60)
+                  if data[pe:pe+4] != b"PE\0\0" or struct.unpack_from("<H", data, pe+92)[0] != 2:
+                      raise ValueError()
+                  count, = struct.unpack_from("<H", data, pe+6)
+                  start = pe + 24 + struct.unpack_from("<H", data, pe+20)[0]
+                  sections = dict(struct.unpack_from("<8s8xI", data, start + 40*i) for i in range(count))
+                  text = sections[b".text\0\0\0"]
+                  rdata = sections[b".rdata\0\0"]
+                  report(f"{kind} exe={len(data)} zip={archive.stat().st_size} text={text} rdata={rdata}")
+          except Exception:
+              raise SystemExit("Invalid package layout or binary.")
