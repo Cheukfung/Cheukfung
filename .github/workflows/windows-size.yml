@@ -1,0 +1,124 @@
+name: Windows size comparison
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: windows-size
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      fingerprint: ${{ steps.source.outputs.fingerprint }}
+    steps:
+      - name: Pin source fingerprint
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          set -euo pipefail
+          revision=$(gh api "repos/$SOURCE_REPO/commits/main" --jq .sha 2>/dev/null | tr -d '\r')
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "fingerprint=$(printf '%s' "$revision" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  measure:
+    needs: source
+    name: Windows x64 / ${{ matrix.profile }}
+    runs-on: windows-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { profile: baseline,  opt: '3', lto: 'false', units: '16' }
+          - { profile: thin,      opt: '3', lto: thin,    units: '16' }
+          - { profile: size,      opt: s,   lto: thin,    units: '16' }
+          - { profile: size-1,    opt: s,   lto: thin,    units: '1' }
+    steps:
+      - name: Fetch matching source without persisting credentials
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          EXPECTED: ${{ needs.source.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          revision=$(gh api "repos/$SOURCE_REPO/commits/main" --jq .sha 2>/dev/null | tr -d '\r')
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$(printf '%s' "$revision" | sha256sum | cut -d' ' -f1)" != "$EXPECTED" ]]; then
+            echo 'Source changed while scheduling jobs. Re-run the comparison.'
+            exit 1
+          fi
+          mkdir source
+          gh api "repos/$SOURCE_REPO/tarball/$revision" 2>/dev/null | tar -xzf - -C source --strip-components=1 2>/dev/null
+      - name: Prepare toolchain
+        shell: pwsh
+        working-directory: source
+        run: |
+          rustup default stable
+          if ($LASTEXITCODE) { throw 'Toolchain setup failed.' }
+          rustc -vV
+          cargo -V
+          cargo fetch --locked --target x86_64-pc-windows-msvc *> "$env:RUNNER_TEMP/fetch.log"
+          if ($LASTEXITCODE) { throw 'Dependency fetch failed.' }
+      - name: Build and measure packages
+        working-directory: source
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt }}
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.units }}
+          APP_PUBLIC_NAME: ${{ secrets.APP_PUBLIC_NAME }}
+        run: |
+          $env:GITHUB_OUTPUT = ''
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process pwsh -ArgumentList '-NoLogo -NoProfile -NonInteractive -File ./ci/package-windows.ps1' -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP/package.log" -RedirectStandardError "$env:RUNNER_TEMP/package.err"
+          $peak = 0
+          while (-not $p.WaitForExit(3000)) {
+            $rss = (Get-Process -Name rustc,cargo,link,cl,nmake,perl -ErrorAction SilentlyContinue | Measure-Object -Property WorkingSet64 -Sum).Sum
+            if ($rss -gt $peak) { $peak = $rss }
+          }
+          $timer.Stop()
+          if ($p.ExitCode -ne 0) { throw 'Packaging failed.' }
+          $seconds = [math]::Round($timer.Elapsed.TotalSeconds, 1)
+          "Packaging seconds=$seconds sampled_build_rss_bytes=$peak" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - name: Report sizes only
+        shell: python
+        working-directory: source
+        run: |
+          import os, struct, zipfile
+          from pathlib import Path
+
+          def report(line):
+              print(line)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(line + "\n\n")
+
+          try:
+              dist = Path("target/dist")
+              installer, = dist.glob("*.exe")
+              report(f"Installer bytes={installer.stat().st_size}")
+              for kind, pattern in (("Main", "*-windows-x64.zip"), ("Demo", "*-demo-*-windows-x64.zip")):
+                  archive, = (p for p in dist.glob(pattern) if ("-demo-" in p.name) == (kind == "Demo"))
+                  with zipfile.ZipFile(archive) as z:
+                      entry, = z.infolist()
+                      data = z.read(entry)
+                  pe, = struct.unpack_from("<I", data, 60)
+                  if data[pe:pe+4] != b"PE\0\0" or struct.unpack_from("<H", data, pe+92)[0] != 2:
+                      raise ValueError()
+                  count, = struct.unpack_from("<H", data, pe+6)
+                  start = pe + 24 + struct.unpack_from("<H", data, pe+20)[0]
+                  sections = dict(struct.unpack_from("<8s8xI", data, start + 40*i) for i in range(count))
+                  text = sections[b".text\0\0\0"]
+                  rdata = sections[b".rdata\0\0"]
+                  report(f"{kind} exe={len(data)} zip={archive.stat().st_size} text={text} rdata={rdata}")
+          except Exception:
+              raise SystemExit("Invalid package layout or binary.")
